@@ -1,0 +1,136 @@
+import os
+import re
+import requests
+import tempfile
+import pandas as pd
+import camelot
+import pdfplumber
+import warnings
+from datetime import datetime, timedelta
+
+# Suppress warnings like "CropBox missing..."
+warnings.filterwarnings("ignore")
+
+# Create a temp directory to store PDFs
+temp_dir = tempfile.mkdtemp()
+
+def download_pdf(url, filename):
+    """Download PDF from URL."""
+    try:
+        r = requests.get(url, verify=False, timeout=30)
+        if r.status_code == 200:
+            filepath = os.path.join(temp_dir, filename)
+            with open(filepath, "wb") as f:
+                f.write(r.content)
+            return filepath
+    except Exception:
+        return None
+    return None
+
+def extract_with_camelot(filepath):
+    """Try extracting using Camelot (structured)."""
+    try:
+        tables = camelot.read_pdf(filepath, pages="all", flavor="lattice")
+        for table in tables:
+            df = table.df
+            for _, row in df.iterrows():
+                if "Delhi" in " ".join(row):
+                    return " ".join(row)
+    except Exception:
+        return None
+    return None
+
+def extract_with_pdfplumber(filepath):
+    """Fallback to pdfplumber if Camelot fails."""
+    try:
+        with pdfplumber.open(filepath) as pdf:
+            for page in pdf.pages:
+                text = page.extract_text()
+                for line in text.splitlines():
+                    if "Delhi" in line:
+                        return line
+    except Exception:
+        return None
+    return None
+
+def clean_aqi_text(raw_line):
+    """
+    Parse raw Delhi line into AQI numeric, category, pollutants.
+    Example: "Delhi Poor 273 PM2.5, PM10" → (273, "Poor", "PM2.5, PM10")
+    """
+    if not raw_line:
+        return None, None, None
+
+    text = raw_line.replace(",", " ").replace("  ", " ").strip()
+
+    # Match: Delhi <Category> <AQI value> <Pollutants...>
+    match = re.search(r"Delhi\s+([A-Za-z\s]+?)\s+(\d{2,3})\s+(.*)", text, re.IGNORECASE)
+    if match:
+        category = match.group(1).strip()
+        aqi_value = match.group(2).strip()
+        pollutants = match.group(3).strip()
+
+        # Normalize pollutants
+        pollutants = pollutants.replace("PM ", "PM").replace("  ", " ")
+
+        return aqi_value, category, pollutants
+
+    return None, None, None
+
+def process_date_range(start_date, end_date):
+    """Loop over range and extract Delhi AQI."""
+    curr_date = start_date
+    records = []
+
+    while curr_date <= end_date:
+        date_str = curr_date.strftime("%Y%m%d")
+        url = f"https://cpcb.nic.in/upload/Downloads/AQI_Bulletin_{date_str}.pdf"
+        filename = f"AQI_{date_str}.pdf"
+
+        filepath = download_pdf(url, filename)
+        if filepath:
+            raw_line = extract_with_camelot(filepath)
+            if not raw_line:
+                raw_line = extract_with_pdfplumber(filepath)
+
+            if raw_line:
+                aqi, category, pollutant = clean_aqi_text(raw_line)
+                if aqi:
+                    print(f"{date_str} → Delhi AQI={aqi} ({category}), Pollutant={pollutant}")
+                    records.append({
+                        "Date": curr_date.strftime("%Y-%m-%d"),
+                        "AQI (Numeric)": aqi,
+                        "AQI Category": category,
+                        "Pollutant": pollutant
+                    })
+                else:
+                    print(f"{date_str} → Could not parse Delhi line: {raw_line}")
+            else:
+                print(f"{date_str} → No Delhi data found")
+        else:
+            print(f"{date_str} → PDF not available")
+
+        curr_date += timedelta(days=1)
+
+    return records
+
+# ----------------- RUN SCRIPT -----------------
+choice = input("Choose selection mode:\n1. Years + Months selection\n2. Custom date range\nEnter 1 or 2: ")
+
+if choice.strip() == "2":
+    rng = input("Enter range (YYYY-MM-DD to YYYY-MM-DD): ")
+    start_str, end_str = [x.strip() for x in rng.split("to")]
+    start_date = datetime.strptime(start_str, "%Y-%m-%d")
+    end_date = datetime.strptime(end_str, "%Y-%m-%d")
+
+    records = process_date_range(start_date, end_date)
+
+    if records:
+        df = pd.DataFrame(records)
+        output_file = "Delhi_AQI_Data.xlsx"
+        df.to_excel(output_file, index=False)
+        print(f"\n✅ Data saved to {output_file}")
+    else:
+        print("No records found.")
+else:
+    print("Only date range mode implemented in this version.")
